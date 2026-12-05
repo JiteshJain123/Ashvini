@@ -1,12 +1,11 @@
 
 """CelesTrak general perturbations data.
 
-Satellite data is cached locally and reused for two hours.
-If CelesTrak is temporarily unavailable, an older cached catalogue
+Satellite data is downloaded in CSV format and cached locally for two hours.
+If CelesTrak is temporarily unavailable, an older valid cached catalogue
 is used whenever one exists.
 """
 
-import json
 import logging
 import time
 from collections.abc import Iterable
@@ -14,7 +13,7 @@ from pathlib import Path
 
 import httpx
 
-from ..orbits.elements import OrbitRecord, from_omm
+from ..orbits.elements import OrbitRecord, parse_omm_csv
 
 log = logging.getLogger(__name__)
 
@@ -24,10 +23,10 @@ CACHE_SECONDS = 2 * 3600
 
 
 def cache_path(cache_dir: Path, group: str) -> Path:
-    return cache_dir / f"celestrak-{group}.json"
+    return cache_dir / f"celestrak-{group}.csv"
 
 
-def read_cache(path: Path, max_age_s: float) -> list[dict] | None:
+def read_cache(path: Path, max_age_s: float) -> str | None:
     if not path.exists():
         return None
 
@@ -35,107 +34,90 @@ def read_cache(path: Path, max_age_s: float) -> list[dict] | None:
         return None
 
     try:
-        data = json.loads(path.read_text())
-        return data if isinstance(data, list) else None
-    except (json.JSONDecodeError, OSError):
-        log.warning("Invalid CelesTrak cache: %s", path)
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        log.warning("Could not read CelesTrak cache: %s", path)
         return None
 
 
-def download_group(client: httpx.Client, group: str) -> list[dict]:
-    log.info("Downloading CelesTrak group: %s", group)
+def download_group(client: httpx.Client, group: str) -> str:
+    log.info("Downloading CelesTrak CSV group: %s", group)
 
     resp = client.get(
         GP_URL,
-        params={"GROUP": group, "FORMAT": "json"},
+        params={"GROUP": group, "FORMAT": "csv"},
     )
 
     if resp.status_code != 200:
         log.error("CELESTRAK STATUS: %s", resp.status_code)
         log.error("CELESTRAK RESPONSE: %s", resp.text[:2000])
 
+    # Do not automatically retry failed requests.
     resp.raise_for_status()
 
-    if not resp.text.lstrip().startswith("["):
-        raise ValueError(
-            f"CelesTrak returned unexpected data for {group}: "
-            f"{resp.text[:200]}"
-        )
+    csv_text = resp.text
 
-    return resp.json()
+    # Check that the response is valid CelesTrak CSV before caching it.
+    records = parse_omm_csv(csv_text)
+
+    if not records:
+        raise ValueError(f"CelesTrak returned no records for group {group!r}")
+
+    return csv_text
 
 
 def fetch_group(
     client: httpx.Client,
     group: str,
     cache_dir: Path,
-) -> list[dict]:
+) -> list[OrbitRecord]:
 
     path = cache_path(cache_dir, group)
 
-    # 1. Use fresh cached data.
+    # 1. Try fresh cache first.
     cached = read_cache(path, CACHE_SECONDS)
 
     if cached is not None:
-        log.info("Using fresh CelesTrak cache for %s", group)
-        return cached
+        try:
+            records = parse_omm_csv(cached)
+            log.info("Using fresh CelesTrak cache for %s", group)
+            return records
+        except (ValueError, KeyError, TypeError) as exc:
+            log.warning("Fresh CelesTrak cache is invalid for %s: %s", group, exc)
 
-    # 2. Try downloading fresh data.
+    # 2. Download fresh CSV data.
     try:
-        rows = download_group(client, group)
+        csv_text = download_group(client, group)
+        records = parse_omm_csv(csv_text)
 
-        # Save downloaded data.
+        # Save only valid CSV data.
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_suffix(".tmp")
-        temp_path.write_text(json.dumps(rows))
+        temp_path.write_text(csv_text, encoding="utf-8")
         temp_path.replace(path)
 
-        log.info("Saved CelesTrak cache for %s", group)
-        return rows
+        log.info("Saved CelesTrak CSV cache for %s", group)
+        return records
 
-    except (httpx.HTTPError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        log.warning("CelesTrak download failed for %s: %s", group, exc)
 
-        log.warning(
-            "CelesTrak download failed for %s: %s",
-            group,
-            exc,
-        )
-
-        # 3. Fall back to older cache.
+        # 3. Try an older cached catalogue.
         stale = read_cache(path, float("inf"))
 
         if stale is not None:
-            log.warning(
-                "Using stale cached satellite data for %s",
-                group,
-            )
-            return stale
+            try:
+                records = parse_omm_csv(stale)
+                log.warning("Using older cached satellite data for %s", group)
+                return records
+            except (ValueError, KeyError, TypeError) as cache_exc:
+                log.error("Older CelesTrak cache is invalid: %s", cache_exc)
 
-        # No cache available: fail clearly.
+        # 4. No valid cache is available.
         raise RuntimeError(
             f"CelesTrak failed for group {group!r} "
-            "and no cached catalogue is available."
+            "and no valid cached catalogue is available."
         ) from exc
-
-
-def records_from_rows(
-    rows: Iterable[dict],
-    source: str = "celestrak",
-) -> list[OrbitRecord]:
-
-    records = []
-
-    for row in rows:
-        try:
-            records.append(from_omm(row, source))
-        except (KeyError, ValueError) as exc:
-            log.warning(
-                "Skipping malformed GP record %s: %s",
-                row.get("NORAD_CAT_ID"),
-                exc,
-            )
-
-    return records
 
 
 def newest_per_object(
@@ -171,7 +153,7 @@ def fetch_catalogue(
         timeout=60,
         headers={
             "User-Agent": USER_AGENT,
-            "Accept": "application/json",
+            "Accept": "text/csv",
         },
         follow_redirects=True,
     )
@@ -180,8 +162,8 @@ def fetch_catalogue(
         records = []
 
         for group in groups:
-            rows = fetch_group(client, group, cache_dir)
-            records.extend(records_from_rows(rows))
+            group_records = fetch_group(client, group, cache_dir)
+            records.extend(group_records)
 
         return newest_per_object(records)
 
