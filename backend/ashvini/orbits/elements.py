@@ -1,5 +1,8 @@
+
 """Orbit records: one object, its latest mean elements, and the numbers people ask about first."""
 
+import csv
+import io
 import math
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -73,7 +76,7 @@ def from_tle(name: str, line1: str, line2: str, source: str = "tle") -> OrbitRec
 
 
 def from_omm(fields: dict, source: str = "celestrak") -> OrbitRecord:
-    """CelesTrak's JSON GP records use the CCSDS OMM keyword names, which sgp4 reads directly."""
+    """Read a CelesTrak JSON GP record."""
     sat = Satrec()
     omm.initialize(sat, {k: str(v) for k, v in fields.items()})
     name = str(fields.get("OBJECT_NAME", "")).strip()
@@ -85,6 +88,40 @@ def from_omm(fields: dict, source: str = "celestrak") -> OrbitRecord:
         satrec=sat,
         source=source,
     )
+
+
+def from_csv_row(fields: dict, source: str = "celestrak") -> OrbitRecord:
+    """Read one CelesTrak CSV GP record using its CCSDS OMM column names."""
+    return from_omm(fields, source)
+
+
+def parse_omm_csv(text: str, source: str = "celestrak") -> list[OrbitRecord]:
+    """Read CelesTrak GP data in CSV format."""
+    records = []
+    reader = csv.DictReader(io.StringIO(text))
+
+    if not reader.fieldnames:
+        raise ValueError("CelesTrak returned CSV without column headers.")
+
+    required = {"NORAD_CAT_ID", "OBJECT_NAME", "EPOCH"}
+    missing = required.difference(reader.fieldnames)
+    if missing:
+        raise ValueError(
+            "CelesTrak CSV is missing required columns: "
+            + ", ".join(sorted(missing))
+        )
+
+    for row in reader:
+        try:
+            records.append(from_csv_row(row, source))
+        except (KeyError, ValueError, TypeError) as exc:
+            name = row.get("OBJECT_NAME", "unknown object")
+            raise ValueError(f"Could not parse CelesTrak CSV record {name!r}: {exc}") from exc
+
+    if not records:
+        raise ValueError("CelesTrak CSV contained no orbit records.")
+
+    return records
 
 
 def parse_tle_text(text: str, source: str = "tle") -> list[OrbitRecord]:
