@@ -34,6 +34,9 @@ def read_cache(path: Path, max_age_s: float) -> list[dict] | None:
 
 def download_group(client: httpx.Client, group: str) -> list[dict]:
     resp = client.get(GP_URL, params={"GROUP": group, "FORMAT": "json"})
+    if resp.status_code != 200:
+    print("CELESTRAK STATUS:", resp.status_code)
+    print("CELESTRAK RESPONSE:", resp.text[:2000])
     resp.raise_for_status()
     if not resp.text.lstrip().startswith("["):
         raise ValueError(f"CelesTrak returned no data for group {group!r}: {resp.text[:80]}")
